@@ -46,7 +46,11 @@ PY = os.environ.get(
 
 
 class WeChatPublishError(RuntimeError):
-    pass
+    """流水线任一步 CLI 子进程非零退出时抛出，携带 step / cmd / 输出尾部。
+
+    publish_wechat_oa 会捕获本异常并转成人类可读的错误摘要返回给 Agent，
+    避免把原始 traceback 暴露给终端用户。
+    """
 
 
 def _run(cmd, step):
