@@ -1,3 +1,14 @@
+"""产品专家 Agent 的构造与运行入口。
+
+对外提供三个入口：
+- build_agent()：评测与生产共用的构造逻辑（含 tools / llm / loop_guard）
+- run(question)：单次评测入口，一问一 trace，同步返回答案与调用链
+- chat_loop()：交互式多轮对话，复用同一 Agent 实例累积历史上下文
+
+注意本文件实际位于 agent/ 包内，文件名带连字符的历史描述已过时；
+评测侧仍通过 eval/runner.py 的 load_agent_entry() 按路径加载。
+"""
+
 import warnings
 # 必须放在所有 import 之前：LeafSpec 的 FutureWarning 在 import praisonaiagents
 # （→ litellm/pytree）阶段就触发，过滤器装晚了就拦不住。
@@ -55,8 +66,8 @@ def _collect_answer(raw) -> str:
 def run(question: str) -> RunResult:
     """评测唯一入口：一问一 trace，同步返回答案与完整调用链。
 
-    本文件名带连字符、不可直接 import，评测侧通过 eval/runner.py 的
-    load_agent_entry() 按路径加载后调用本函数。
+    评测侧通过 eval/runner.py 的 load_agent_entry() 按路径加载本模块后调用该函数，
+    与直接 import 等价——保留按路径加载是为了兼容旧的评测配置。
 
     用 productor.run() 而不是 .start()：库源码 execution_mixin.py 明确写了
     .start() 在 TTY 下默认流式、返回 Generator 且带 verbose 富文本；
