@@ -1,12 +1,30 @@
+"""
+RAG 总结服务模块（rag.rag_service）
+=====================================
+
+实现“检索增强生成（RAG）”主链路：接收用户提问 -> 多路召回并精排参考资料
+（HyDE 假设答案 + 向量召回 + 词法召回 + 交叉编码器重排）-> 拼接 prompt
+-> 调用对话大模型生成总结回复。
+
+评测支持：实例上记录最近一次调用的检索证据（last_retrieved）与最终
+prompt（last_prompt），由上层工具取走写入 trace，避免 rag 层反向依赖评测设施。
+注意：单例 + 实例属性记录，仅适用于串行调用（评测 runner 已保证）。
+
+本模块可独立运行（__main__）：构造服务并对示例提问做一次总结。
+"""
+
 import sys
 import os
 from pathlib import Path
+
+# 把项目根目录加入模块搜索路径，保证从任意工作目录运行时都能 import 本地包
 sys.path.append(str(Path(__file__).parent.parent))
 
 
 """
 总结服务类：用户提问，搜索参考资料，将提问和参考资料提交给模型，让模型总结回复
 """
+# ===== 第三方依赖 =====
 from langchain_core.documents import Document
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import PromptTemplate
@@ -14,6 +32,7 @@ from langchain_core.messages import HumanMessage
 import requests
 
 
+# ===== 项目内模块、工具与配置 =====
 from rag.vector_store import VectorStoreService
 from utils.prompt_loader import load_rag_prompts
 from utils.logger_handler import logger
@@ -22,6 +41,13 @@ from settings import embedding_api_key, embedding_base_url, rerank_model, candid
 
 
 def print_prompt(prompt):
+    """LCEL 链路中的调试透传节点：原用于打印 prompt，当前原样返回。
+
+    参数：
+        prompt: 待透传的 prompt 对象（PromptValue / str 等）。
+    返回值：
+        与入参完全相同的对象，不做任何修改，保证链路数据不变。
+    """
     # print("="*20)
     # print(prompt.to_string())
     # print("="*20)
@@ -30,7 +56,26 @@ def print_prompt(prompt):
 
 
 class RagSummarizeService(object):
+    """RAG 总结服务：编排检索、重排与大模型生成的完整问答流程。
+
+    属性：
+        vector_store (VectorStoreService): 向量库服务实例。
+        retriever: 默认稠密检索器。
+        prompt_text (str): RAG 提示词原始文本。
+        prompt_template (PromptTemplate): 由 prompt_text 构建的模板对象。
+        model: 生成最终回复的对话大模型。
+        hyde_model: 生成“假设性答案”的对话大模型。
+        chain: LCEL 生成链（prompt | 透传 | 模型 | 字符串解析器）。
+        last_retrieved (list[dict]): 最近一次调用的检索证据（评测用）。
+        last_prompt (str): 最近一次调用格式化后的完整 prompt（评测用）。
+    """
+
     def __init__(self):
+        """初始化服务：构建向量库、检索器、提示词模板与生成链。
+
+        不接收外部参数，依赖全局 settings 与 model.factory 工厂对象；
+        同时初始化评测字段。返回 None（构造方法）。
+        """
         self.vector_store = VectorStoreService()
         self.retriever = self.vector_store.get_retriever()
         self.prompt_text = load_rag_prompts()
@@ -45,10 +90,29 @@ class RagSummarizeService(object):
         self.last_prompt: str = ""
 
     def _init_chain(self):
+        """构建并返回 LCEL 生成链。
+
+        链路：prompt_template | print_prompt（调试透传）| model | StrOutputParser。
+        返回值：
+            RunnableSequence: 接收 {"input", "context"}、输出回复字符串的可调用链。
+        """
         chain = self.prompt_template | print_prompt | self.model | StrOutputParser()
         return chain
 
     def retriever_docs(self, query: str) -> list[Document]:
+        """多路召回 + 重排：为查询取得最相关的参考资料文档。
+
+        流程：
+          0. HyDE 生成假设性答案作为检索文本（失败回退原查询）；
+          1. 向量召回候选（HyDE 文本 + 原始 query 两路合并，保证可复现）；
+          1.5 词法召回兜底，与向量候选按内容去重合并；
+          1.8 按块内容排序，锁死 rerank 输入顺序以消除并列分轮转；
+          2. 交叉编码器重排（用原始 query 判相关性），取前 k 条；异常回退向量顺序。
+        参数：
+            query (str): 用户原始提问文本。
+        返回值：
+            list[Document]: 按相关性排序、用于拼接 prompt 的参考文档列表。
+        """
         # 0) HyDE：先用 LLM 生成一段“假设性答案”，用它做检索嵌入，
         #    弥补 bi-encoder 对“抽象问句 vs 密集事实清单”匹配弱的短板。
         #    注意：部分 chat 端点不保证 temperature=0 的确定性（实测同一 query
@@ -76,7 +140,15 @@ class RagSummarizeService(object):
 
     @staticmethod
     def _merge_docs(a: list[Document], b: list[Document]) -> list[Document]:
-        """按对象身份去重合并两个候选列表（保留先到者顺序）。"""
+        """按对象身份去重合并两个候选列表（保留先到者顺序）。
+
+        以文档对象的 id 判重，b 中未在 a 出现过的文档追加到末尾。
+        参数：
+            a (list[Document]): 第一批候选（优先保留）。
+            b (list[Document]): 第二批候选（仅追加去重后的新文档）。
+        返回值：
+            list[Document]: 合并去重后的候选列表。
+        """
         seen = {id(d) for d in a}
         merged = list(a)
         for d in b:
@@ -91,6 +163,10 @@ class RagSummarizeService(object):
         让 LLM 仅凭自身知识写一段像知识库文档的回答要点（含关键术语），
         用其嵌入去检索，能显著拉近“抽象问题”与“密集事实清单答案块”的距离。
         任何异常都回退到原始 query，不影响主链路。
+        参数：
+            query (str): 用户原始提问文本。
+        返回值：
+            str | None: 生成的假设性答案文本；未启用 hyde_enabled 或异常时返回 None。
         """
         if not hyde_enabled:
             return None
@@ -114,6 +190,12 @@ class RagSummarizeService(object):
         基础 bi-encoder 对“问句 vs 密集事实清单”类查询排序偏弱（曾出现无关页
         余弦 0.80 压过答案块 0.40 的情况），交叉编码器做 query-doc 全注意力匹配
         可显著纠正。返回按相关性降序的前 top_n 条；任何异常都回退到原始顺序。
+        参数：
+            query (str): 用户原始提问，用于判定 query-doc 相关性。
+            docs (list[Document]): 待重排的候选文档（输入顺序已锁定）。
+            top_n (int): 需要返回的相关文档条数。
+        返回值：
+            list[Document]: 相关性降序的前 top_n 条；异常时回退为 docs 的前 top_n 条。
         """
         if not docs:
             return docs
@@ -142,6 +224,18 @@ class RagSummarizeService(object):
             return docs[:top_n]
 
     def rag_summarize(self, query: str) -> str:
+        """RAG 主入口：检索参考资料并调用大模型生成总结回复。
+
+        步骤：
+          1. 调用 retriever_docs 取得参考文档；
+          2. 把每篇文档格式化为“【参考资料N】”片段，拼接成 context；
+          3. 记录 last_retrieved（检索证据）与 last_prompt（最终 prompt）供评测；
+          4. 经生成链把 {"input", "context"} 交给大模型并返回其文本回复。
+        参数：
+            query (str): 用户提问文本。
+        返回值：
+            str: 大模型基于参考资料生成的总结 / 回复文本。
+        """
 
         context_docs = self.retriever_docs(query)
 
@@ -171,6 +265,7 @@ class RagSummarizeService(object):
 
 
 if __name__ == '__main__':
+    # 模块自测入口：构造服务并对示例提问做一次总结，打印回复
     rag = RagSummarizeService()
 
     print(rag.rag_summarize("我是OceanBase"))
