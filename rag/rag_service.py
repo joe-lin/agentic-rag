@@ -21,6 +21,8 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).parent.parent))
 
 
+# 历史遗留的独立说明字符串（非模块/类 docstring）：概述总结服务类的职责。
+# 各属性、方法的用途与参数/返回值说明，以下方 RagSummarizeService 类的文档为准。
 """
 总结服务类：用户提问，搜索参考资料，将提问和参考资料提交给模型，让模型总结回复
 """
@@ -76,12 +78,16 @@ class RagSummarizeService(object):
         不接收外部参数，依赖全局 settings 与 model.factory 工厂对象；
         同时初始化评测字段。返回 None（构造方法）。
         """
+        # 向量库服务实例，以及其默认的稠密检索器（返回条数取自全局 settings.k）
         self.vector_store = VectorStoreService()
         self.retriever = self.vector_store.get_retriever()
+        # 加载 RAG 提示词文本，并构建可注入变量的 PromptTemplate
         self.prompt_text = load_rag_prompts()
         self.prompt_template = PromptTemplate.from_template(self.prompt_text)
+        # chat_model 负责生成最终回复；hyde_chat_model 负责生成 HyDE 假设性答案
         self.model = chat_model
         self.hyde_model = hyde_chat_model
+        # 由 _init_chain 构建的 LCEL 生成链（prompt -> 透传 -> 模型 -> 字符串解析）
         self.chain = self._init_chain()
         # 评测用：最近一次调用的检索证据与最终 prompt。
         # 这里刻意不 import utils.trace，避免 rag 层依赖评测设施；由工具层取走后写入 trace。
@@ -96,6 +102,7 @@ class RagSummarizeService(object):
         返回值：
             RunnableSequence: 接收 {"input", "context"}、输出回复字符串的可调用链。
         """
+        # 用 LCEL 管道符串联：模板渲染 -> print_prompt 调试透传 -> 大模型 -> 输出解析为字符串
         chain = self.prompt_template | print_prompt | self.model | StrOutputParser()
         return chain
 
@@ -237,14 +244,17 @@ class RagSummarizeService(object):
             str: 大模型基于参考资料生成的总结 / 回复文本。
         """
 
+        # 1) 多路召回 + 重排，取得按相关性排序的参考文档
         context_docs = self.retriever_docs(query)
 
+        # 2) 逐篇编号并格式化为“【参考资料N】”片段，拼接成单个 context 文本
         context = ""
         counter = 0
         for doc in context_docs:
             counter += 1
             context += f"【参考资料{counter}】: 参考资料：{doc.page_content} | 参考元数据：{doc.metadata}\n"
 
+        # 3) 记录检索证据（块 id / 来源文件名 / 页码 / 内容预览），供上层评测写入 trace
         self.last_retrieved = [
             {
                 "chunk_id": str(getattr(doc, "id", "") or ""),
@@ -254,8 +264,10 @@ class RagSummarizeService(object):
             }
             for doc in context_docs
         ]
+        # 记录格式化后的完整 prompt，供评测核对“真正送入模型的上下文”
         self.last_prompt = self.prompt_template.format(input=query, context=context)
 
+        # 4) 把提问与拼接好的参考资料交给生成链，返回模型的文本回复
         return self.chain.invoke(
             {
                 "input": query,

@@ -53,12 +53,16 @@ class VectorStoreService:
         embedding 函数）与文本切分器，并初始化词法检索缓存。
         无外部参数；返回 None（构造方法）。
         """
+        # Chroma 向量库：按 collection_name 命名、持久化到 persist_directory 目录，
+        # 并用全局 embed_model 作为 embedding 函数，把文档/查询编码为向量
         self.vector_store = Chroma(
             collection_name=collection_name
             ,embedding_function=embed_model
             ,persist_directory=get_abs_path(persist_directory)
         )
 
+        # 递归字符切分器：按 separators 优先级切分，单块不超过 chunk_size，
+        # 相邻块保留 chunk_overlap 的重叠，避免切断上下文语义
         self.spliter = RecursiveCharacterTextSplitter(
             separators=separators
             ,chunk_size=chunk_size
@@ -75,6 +79,7 @@ class VectorStoreService:
         返回值：
             VectorStoreRetriever: 按相似度返回 top-k 文档的检索器对象。
         """
+        # as_retriever 生成标准 LangChain 检索器；search_kwargs.k 决定返回的最相似文档条数
         return self.vector_store.as_retriever(search_kwargs={"k": k_override if k_override is not None else k})
 
     # ------------------------------------------------------------------
@@ -89,7 +94,9 @@ class VectorStoreService:
         返回值：
             list[Document]: 向量库中的全部文档（含 page_content 与 metadata）。
         """
+        # 仅首次调用时从 Chroma 读取，之后复用缓存，避免每次词法检索都做全量 I/O
         if self._all_docs is None:
+            # 只取文本内容与元数据（不取向量），重建为 Document 对象供词法打分
             data = self.vector_store.get(include=["documents", "metadatas"])
             self._all_docs = [
                 Document(page_content=d, metadata=m or {})
@@ -123,6 +130,7 @@ class VectorStoreService:
         返回值：
             float: 词法匹配得分；query 无有效 bigram 时返回 0.0。
         """
+        # query 无有效 bigram（如空串或单字符）时无法计算重叠，直接记 0 分
         qb = VectorStoreService._bigrams(query)
         if not qb:
             return 0.0
@@ -140,9 +148,11 @@ class VectorStoreService:
         返回值：
             list[Document]: 按词法得分降序排列、最多 top_n 条的文档列表。
         """
+        # 惰性加载全量文档，逐篇计算词法得分；仅保留得分 > 0（有字面重叠）的文档
         docs = self._load_all_docs()
         scored = [(self._lex_score(query, d.page_content), d) for d in docs]
         scored = [(s, d) for s, d in scored if s > 0]
+        # 按词法得分降序排序，取前 top_n 条文档返回
         scored.sort(key=lambda x: x[0], reverse=True)
         return [d for _, d in scored[:top_n]]
 
@@ -160,7 +170,15 @@ class VectorStoreService:
         """
 
         def check_md5_hex(md5_for_check: str):
-            """检查 md5 是否已处理：记录文件不存在则创建并返回 False，命中记录返回 True。"""
+            """检查指定 md5 是否已写入去重记录文件，用于增量加载判重。
+
+            记录文件不存在时先创建空文件并视为未处理；随后逐行比对已记录的 md5，
+            命中即表示该知识库文件已成功加载过，应当跳过。
+            参数：
+                md5_for_check (str): 待检查的知识库文件 MD5 十六进制字符串。
+            返回值：
+                bool: True 表示该 md5 已处理（跳过加载），False 表示未处理（需要加载）。
+            """
             if not os.path.exists(get_abs_path(md5_hex_store)):
                 # 创建文件
                 open(get_abs_path(md5_hex_store), "w", encoding="utf-8").close()
@@ -175,12 +193,24 @@ class VectorStoreService:
                 return False            # md5 没处理过
 
         def save_md5_hex(md5_for_check: str):
-            """把已成功处理文件的 md5 追加写入去重记录文件。"""
+            """把已成功加载文件的 md5 追加写入去重记录文件，供下次判重。
+
+            参数：
+                md5_for_check (str): 已成功写入向量库的知识库文件 MD5 十六进制字符串。
+            返回值：无（None）。
+            """
             with open(get_abs_path(md5_hex_store), "a", encoding="utf-8") as f:
                 f.write(md5_for_check + "\n")
 
         def get_file_documents(read_path: str):
-            """按扩展名分发读取器：txt -> txt_loader，pdf -> pdf_loader，其余返回空列表。"""
+            """按文件扩展名分发读取器，把知识库文件读成 Document 列表。
+
+            txt -> txt_loader，pdf -> pdf_loader，其余类型返回空列表。
+            参数：
+                read_path (str): 待读取的知识库文件路径（绝对路径）。
+            返回值：
+                list[Document]: 读取到的文档列表；不支持的文件类型返回空列表 []。
+            """
             if read_path.endswith("txt"):
                 return txt_loader(read_path)
 
@@ -189,6 +219,7 @@ class VectorStoreService:
 
             return []
 
+        # 仅扫描 data_path 下允许类型（如 txt / pdf）的知识库文件
         allowed_files_path: list[str] = listdir_with_allowed_type(
             get_abs_path(data_path),
             tuple(allow_knowledge_file_type),
@@ -198,17 +229,20 @@ class VectorStoreService:
             # 获取文件的MD5
             md5_hex = get_file_md5_hex(path)
 
+            # 已加载过的文件直接跳过，实现增量加载、避免重复写入向量库
             if check_md5_hex(md5_hex):
                 logger.info(f"[加载知识库]{path}内容已经存在知识库内，跳过")
                 continue
 
             try:
+                # 按扩展名分发读取器，把文件内容读成 Document 列表
                 documents: list[Document] = get_file_documents(path)
 
                 if not documents:
                     logger.warning(f"[加载知识库]{path}内没有有效文本内容，跳过")
                     continue
 
+                # 把整篇文档递归切分为定长、带重叠的块，便于后续按块检索
                 split_document: list[Document] = self.spliter.split_documents(documents)
 
                 if not split_document:
